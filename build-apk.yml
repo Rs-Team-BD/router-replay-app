@@ -1,0 +1,479 @@
+name: Build Debug APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Create Project Files
+        run: |
+          mkdir -p app/src/main/java/com/example/routersupport
+          mkdir -p app/src/main/res/layout
+          mkdir -p gradle/wrapper
+
+          cat << 'EOF' > settings.gradle
+          rootProject.name = "RouterRelayApp"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > build.gradle
+          buildscript {
+              ext.kotlin_version = '1.9.24'
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+              dependencies {
+                  classpath 'com.android.tools.build:gradle:8.5.2'
+                  classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
+              }
+          }
+          task clean(type: Delete) {
+              delete rootProject.buildDir
+          }
+          EOF
+
+          cat << 'EOF' > gradle/wrapper/gradle-wrapper.properties
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF
+
+          cat << 'EOF' > gradlew
+          #!/usr/bin/env sh
+          set -e
+          GRADLE_URL="https://services.gradle.org/distributions/gradle-8.7-bin.zip"
+          CACHE_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}/wrapper/dists/gradle-8.7-bin"
+          mkdir -p "$CACHE_DIR"
+          ZIP_FILE="$CACHE_DIR/gradle-8.7-bin.zip"
+          DIST_DIR="$CACHE_DIR/gradle-8.7"
+          if [ ! -d "$DIST_DIR" ]; then
+            curl -fsSL "$GRADLE_URL" -o "$ZIP_FILE"
+            unzip -q "$ZIP_FILE" -d "$CACHE_DIR"
+          fi
+          exec "$DIST_DIR/bin/gradle" "$@"
+          EOF
+          chmod +x gradlew
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.example.routersupport'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.example.routersupport"
+                  minSdk 23
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.13.1'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'com.google.android.material:material:1.12.0'
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="Router Relay"
+                  android:usesCleartextTraffic="true"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/layout/activity_main.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="20dp"
+              android:gravity="center_horizontal">
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="Remote Router Support"
+                  android:textSize="22sp"
+                  android:textStyle="bold"
+                  android:layout_marginBottom="16dp" />
+
+              <TextView
+                  android:id="@+id/tvSessionCode"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="Code: ----"
+                  android:textSize="28sp"
+                  android:textStyle="bold"
+                  android:layout_marginBottom="16dp" />
+
+              <TextView
+                  android:id="@+id/tvStatus"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="Status: Idle"
+                  android:textSize="15sp"
+                  android:layout_marginBottom="20dp" />
+
+              <Button
+                  android:id="@+id/btnToggle"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="Start Relay" />
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/routersupport/DualNetworkBridge.kt
+          package com.example.routersupport
+
+          import android.content.Context
+          import android.net.ConnectivityManager
+          import android.net.LinkProperties
+          import android.net.Network
+          import android.net.NetworkCapabilities
+          import android.net.NetworkRequest
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import java.io.OutputStreamWriter
+          import java.net.HttpURLConnection
+          import java.net.InetSocketAddress
+          import java.net.Socket
+          import java.net.URL
+
+          class DualNetworkBridge(private val context: Context) {
+
+              private val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+              @Volatile var wifiNetwork: Network? = null
+              @Volatile var cellularNetwork: Network? = null
+              @Volatile private var wifiLinkProps: LinkProperties? = null
+
+              private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
+                  override fun onAvailable(network: Network) {
+                      wifiNetwork = network
+                  }
+                  override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                      if (network == wifiNetwork) {
+                          wifiLinkProps = linkProperties
+                      }
+                  }
+                  override fun onLost(network: Network) {
+                      if (network == wifiNetwork) {
+                          wifiNetwork = null
+                          wifiLinkProps = null
+                      }
+                  }
+              }
+
+              private val cellCallback = object : ConnectivityManager.NetworkCallback() {
+                  override fun onAvailable(network: Network) {
+                      cellularNetwork = network
+                  }
+                  override fun onLost(network: Network) {
+                      if (network == cellularNetwork) {
+                          cellularNetwork = null
+                      }
+                  }
+              }
+
+              fun startMonitoring() {
+                  val wifiReq = NetworkRequest.Builder()
+                      .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                      .build()
+                  val cellReq = NetworkRequest.Builder()
+                      .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                      .build()
+
+                  cm.registerNetworkCallback(wifiReq, wifiCallback)
+                  cm.registerNetworkCallback(cellReq, cellCallback)
+              }
+
+              fun stopMonitoring() {
+                  try { cm.unregisterNetworkCallback(wifiCallback) } catch (_: Exception) {}
+                  try { cm.unregisterNetworkCallback(cellCallback) } catch (_: Exception) {}
+              }
+
+              fun findRouterIp(): String? {
+                  val net = wifiNetwork ?: return null
+
+                  wifiLinkProps?.routes?.forEach { route ->
+                      if (route.isDefaultRoute && route.gateway != null) {
+                          val gw = route.gateway?.hostAddress
+                          if (!gw.isNullOrBlank() && gw != "0.0.0.0" && isPortOpen(net, gw, 80, 700)) {
+                              return gw
+                          }
+                      }
+                  }
+
+                  val candidates = listOf(
+                      "192.168.110.1", "192.168.0.1", "192.168.1.1", "192.168.8.1",
+                      "192.168.10.1", "192.168.31.1", "10.0.0.1", "172.16.0.1"
+                  )
+                  for (ip in candidates) {
+                      if (isPortOpen(net, ip, 80, 600)) {
+                          return ip
+                      }
+                  }
+                  return null
+              }
+
+              private fun isPortOpen(network: Network, ip: String, port: Int, timeoutMs: Int): Boolean {
+                  return try {
+                      val socket = Socket()
+                      network.bindSocket(socket)
+                      socket.connect(InetSocketAddress(ip, port), timeoutMs)
+                      socket.close()
+                      true
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
+
+              fun httpGetOnNetwork(network: Network, urlStr: String): Pair<Int, String> {
+                  val conn = (network.openConnection(URL(urlStr)) as HttpURLConnection).apply {
+                      requestMethod = "GET"
+                      connectTimeout = 6000
+                      readTimeout = 8000
+                  }
+                  return readResponse(conn)
+              }
+
+              fun httpPostOnNetwork(
+                  network: Network,
+                  urlStr: String,
+                  body: String,
+                  contentType: String = "application/json; charset=utf-8"
+              ): Pair<Int, String> {
+                  val conn = (network.openConnection(URL(urlStr)) as HttpURLConnection).apply {
+                      requestMethod = "POST"
+                      doOutput = true
+                      connectTimeout = 6000
+                      readTimeout = 8000
+                      setRequestProperty("Content-Type", contentType)
+                  }
+                  OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(body) }
+                  return readResponse(conn)
+              }
+
+              private fun readResponse(conn: HttpURLConnection): Pair<Int, String> {
+                  return try {
+                      val code = conn.responseCode
+                      val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                      val text = BufferedReader(InputStreamReader(stream, "UTF-8")).use { it.readText() }
+                      code to text
+                  } finally {
+                      conn.disconnect()
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/routersupport/MainActivity.kt
+          package com.example.routersupport
+
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.widget.Button
+          import android.widget.TextView
+          import androidx.appcompat.app.AppCompatActivity
+          import org.json.JSONObject
+          import java.util.concurrent.Executors
+          import kotlin.random.Random
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var bridge: DualNetworkBridge
+              private lateinit var tvSessionCode: TextView
+              private lateinit var tvStatus: TextView
+              private lateinit var btnToggle: Button
+
+              private val executor = Executors.newSingleThreadExecutor()
+              private val mainHandler = Handler(Looper.getMainLooper())
+
+              private var isRunning = false
+              private var sessionCode = ""
+              private val relayUrl = "https://dhumketuonline.xyz/router-relay/customer_poll.php"
+
+              private val pollRunnable = object : Runnable {
+                  override fun run() {
+                      if (!isRunning) return
+                      executor.execute {
+                          runCycle()
+                          mainHandler.postDelayed(this, 2000)
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  tvSessionCode = findViewById(R.id.tvSessionCode)
+                  tvStatus = findViewById(R.id.tvStatus)
+                  btnToggle = findViewById(R.id.btnToggle)
+
+                  sessionCode = "R" + Random.nextInt(1000, 9999)
+                  tvSessionCode.text = "Code: $sessionCode"
+
+                  bridge = DualNetworkBridge(this)
+                  bridge.startMonitoring()
+
+                  btnToggle.setOnClickListener {
+                      if (!isRunning) {
+                          isRunning = true
+                          btnToggle.text = "Stop Relay"
+                          updateStatus("Starting...")
+                          mainHandler.post(pollRunnable)
+                      } else {
+                          isRunning = false
+                          btnToggle.text = "Start Relay"
+                          mainHandler.removeCallbacks(pollRunnable)
+                          updateStatus("Stopped")
+                      }
+                  }
+              }
+
+              private fun runCycle() {
+                  val cellNet = bridge.cellularNetwork
+                  val wifiNet = bridge.wifiNetwork
+
+                  if (cellNet == null) {
+                      updateStatus("Mobile Data network not ready")
+                      return
+                  }
+                  if (wifiNet == null) {
+                      updateStatus("Wi-Fi network not connected")
+                      return
+                  }
+
+                  val routerIp = bridge.findRouterIp()
+                  if (routerIp == null) {
+                      updateStatus("Wi-Fi connected, but Router IP not found")
+                      return
+                  }
+
+                  updateStatus("Active | Router: $routerIp | Code: $sessionCode")
+
+                  try {
+                      val pollPayload = JSONObject().apply {
+                          put("action", "poll")
+                          put("session_code", sessionCode)
+                          put("router_ip", routerIp)
+                      }.toString()
+
+                      val (_, pollBody) = bridge.httpPostOnNetwork(cellNet, relayUrl, pollPayload)
+                      val pollJson = JSONObject(pollBody)
+
+                      if (pollJson.optBoolean("has_job", false)) {
+                          val job = pollJson.getJSONObject("job")
+                          val jobId = job.getInt("id")
+                          val method = job.optString("method", "GET")
+                          val path = job.optString("path", "/")
+                          val reqBody = job.optString("request_body", "")
+
+                          val targetUrl = "http://$routerIp$path"
+                          val (respCode, respBody) = if (method.equals("POST", ignoreCase = true)) {
+                              bridge.httpPostOnNetwork(wifiNet, targetUrl, reqBody, "application/x-www-form-urlencoded")
+                          } else {
+                              bridge.httpGetOnNetwork(wifiNet, targetUrl)
+                          }
+
+                          val resultPayload = JSONObject().apply {
+                              put("action", "result")
+                              put("session_code", sessionCode)
+                              put("router_ip", routerIp)
+                              put("job_id", jobId)
+                              put("status_code", respCode)
+                              put("response_body", respBody)
+                          }.toString()
+
+                          bridge.httpPostOnNetwork(cellNet, relayUrl, resultPayload)
+                      }
+                  } catch (e: Exception) {
+                      updateStatus("Error: ${e.message ?: "Network error"}")
+                  }
+              }
+
+              private fun updateStatus(msg: String) {
+                  mainHandler.post {
+                      tvStatus.text = "Status: $msg"
+                  }
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  isRunning = false
+                  mainHandler.removeCallbacks(pollRunnable)
+                  bridge.stopMonitoring()
+                  executor.shutdown()
+              }
+          }
+          EOF
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: router-relay-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
